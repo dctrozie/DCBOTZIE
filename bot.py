@@ -1,6 +1,6 @@
-
 import os
 import sqlite3
+import time
 from threading import Thread, Lock
 
 import discord
@@ -41,41 +41,38 @@ def db_connect():
 def init_database():
     with db_lock:
         con = db_connect()
-        cur = con.cursor()
-
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS vouches (
-                user_id TEXT PRIMARY KEY,
-                total INTEGER DEFAULT 0
-            )
-        """)
-
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS ticket_types (
-                name TEXT PRIMARY KEY,
-                description TEXT NOT NULL
-            )
-        """)
-
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS queues (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id TEXT NOT NULL,
-                items TEXT NOT NULL,
-                amount TEXT NOT NULL,
-                status TEXT DEFAULT 'Processing'
-            )
-        """)
-
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT
-            )
-        """)
-
-        con.commit()
-        con.close()
+        try:
+            cur = con.cursor()
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS vouches (
+                    user_id TEXT PRIMARY KEY,
+                    total INTEGER DEFAULT 0
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS ticket_types (
+                    name TEXT PRIMARY KEY,
+                    description TEXT NOT NULL
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS queues (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id TEXT NOT NULL,
+                    items TEXT NOT NULL,
+                    amount TEXT NOT NULL,
+                    status TEXT DEFAULT 'Processing'
+                )
+            """)
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                )
+            """)
+            con.commit()
+        finally:
+            con.close()
 
 
 def db_execute(query, params=()):
@@ -137,7 +134,6 @@ def health():
 
 def run_web():
     port = int(os.environ.get("PORT", 10000))
-
     app.run(
         host="0.0.0.0",
         port=port,
@@ -146,7 +142,7 @@ def run_web():
 
 
 # ==================================================
-# DISCORD BOT CLASS - ONE INSTANCE ONLY
+# DISCORD BOT
 # ==================================================
 
 intents = discord.Intents.default()
@@ -160,32 +156,25 @@ def is_admin(interaction: discord.Interaction):
     )
 
 
+# Forward references to views are resolved when setup_hook runs,
+# after the complete module has loaded.
 class VantrexBot(commands.Bot):
 
     async def setup_hook(self):
-
-        # Restore queue dropdowns after restart
-        queues = db_fetchall(
+        # Restore queue dropdowns after a restart.
+        for queue_id, status in db_fetchall(
             "SELECT id, status FROM queues"
-        )
+        ):
+            self.add_view(QueueView(queue_id, status))
 
-        for queue_id, status in queues:
-            self.add_view(
-                QueueView(queue_id, status)
-            )
-
-        # Restore ticket dropdown after restart
+        # Restore ticket dropdown after a restart.
         ticket_types = db_fetchall(
-            "SELECT name, description FROM ticket_types"
+            "SELECT name, description FROM ticket_types ORDER BY name"
         )
-
         if ticket_types:
-            self.add_view(
-                TicketView(ticket_types)
-            )
+            self.add_view(TicketView(ticket_types))
 
         synced = await self.tree.sync()
-
         print(f"Synced {len(synced)} slash commands.")
 
 
@@ -196,23 +185,19 @@ bot = VantrexBot(
 
 
 # ==================================================
-# AUTOMATIC STATUS MESSAGE
-# ONE MESSAGE - EDITED EVERY 10 SECONDS
+# STATUS MESSAGE
+# One message is created and then edited every 10 seconds.
 # ==================================================
 
 async def update_status_message():
-
     if STATUS_CHANNEL_ID == 0:
         print("STATUS_CHANNEL_ID is not configured.")
         return
 
     try:
         channel = bot.get_channel(STATUS_CHANNEL_ID)
-
         if channel is None:
-            channel = await bot.fetch_channel(
-                STATUS_CHANNEL_ID
-            )
+            channel = await bot.fetch_channel(STATUS_CHANNEL_ID)
 
         saved = db_fetchone(
             "SELECT value FROM settings WHERE key = ?",
@@ -220,20 +205,20 @@ async def update_status_message():
         )
 
         message = None
-
         if saved:
             try:
-                message = await channel.fetch_message(
-                    int(saved[0])
-                )
-
+                message = await channel.fetch_message(int(saved[0]))
             except discord.NotFound:
                 message = None
 
+        # Timestamp makes each update visible while reusing one message.
+        updated_text = (
+            f"{STATUS_TEXT}\n"
+            f"Last updated: <t:{int(time.time())}:R>"
+        )
+
         if message is None:
-
-            message = await channel.send(STATUS_TEXT)
-
+            message = await channel.send(updated_text)
             db_execute(
                 """
                 INSERT OR REPLACE INTO settings (key, value)
@@ -241,29 +226,20 @@ async def update_status_message():
                 """,
                 ("status_message_id", str(message.id))
             )
-
-            print("Status message created.")
-
+            print(f"Status message created: {message.id}")
         else:
-
-            await message.edit(
-                content=STATUS_TEXT
-            )
-
-            print("Status message updated.")
+            await message.edit(content=updated_text)
+            print(f"Status message updated: {message.id}")
 
     except discord.Forbidden:
         print(
-            "Status error: Bot needs View Channel, "
-            "Read Message History and Send Messages permissions."
+            "Status error: bot needs View Channel, Read Message History "
+            "and Send Messages permissions."
         )
-
     except discord.NotFound:
         print("Status channel was not found. Check STATUS_CHANNEL_ID.")
-
     except discord.HTTPException as error:
         print(f"Status HTTP error: {error}")
-
     except Exception as error:
         print(f"Status update error: {error}")
 
@@ -280,12 +256,9 @@ async def before_status_loop():
 
 @bot.event
 async def on_ready():
-
     print(f"Bot online: {bot.user}")
-
     if not status_loop.is_running():
         status_loop.start()
-
     print("10-second status updater started.")
 
 
@@ -296,7 +269,6 @@ async def on_ready():
 class QueueSelect(discord.ui.Select):
 
     def __init__(self, queue_id, current_status):
-
         self.queue_id = queue_id
 
         options = [
@@ -320,7 +292,6 @@ class QueueSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
-
         if not is_admin(interaction):
             return await interaction.response.send_message(
                 "Only administrators can update queue status.",
@@ -331,7 +302,6 @@ class QueueSelect(discord.ui.Select):
             "SELECT status FROM queues WHERE id = ?",
             (self.queue_id,)
         )
-
         if not record:
             return await interaction.response.send_message(
                 "Queue not found.",
@@ -345,14 +315,18 @@ class QueueSelect(discord.ui.Select):
             )
 
         new_status = self.values[0]
-
         db_execute(
             "UPDATE queues SET status = ? WHERE id = ?",
             (new_status, self.queue_id)
         )
 
-        embed = interaction.message.embeds[0]
+        if not interaction.message.embeds:
+            return await interaction.response.send_message(
+                "Queue embed is missing. The database status was updated.",
+                ephemeral=True
+            )
 
+        embed = interaction.message.embeds[0]
         embed.set_field_at(
             3,
             name="Status",
@@ -370,10 +344,7 @@ class QueueView(discord.ui.View):
 
     def __init__(self, queue_id, status):
         super().__init__(timeout=None)
-
-        self.add_item(
-            QueueSelect(queue_id, status)
-        )
+        self.add_item(QueueSelect(queue_id, status))
 
 
 # ==================================================
@@ -383,7 +354,6 @@ class QueueView(discord.ui.View):
 class TicketSelect(discord.ui.Select):
 
     def __init__(self, ticket_types):
-
         options = [
             discord.SelectOption(
                 label=name[:100],
@@ -402,7 +372,6 @@ class TicketSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
-
         if interaction.guild is None:
             return await interaction.response.send_message(
                 "This can only be used inside a server.",
@@ -410,12 +379,10 @@ class TicketSelect(discord.ui.Select):
             )
 
         category_name = self.values[0]
-
         existing = db_fetchone(
             "SELECT name FROM ticket_types WHERE name = ?",
             (category_name,)
         )
-
         if not existing:
             return await interaction.response.send_message(
                 "This ticket category is no longer available.",
@@ -427,46 +394,34 @@ class TicketSelect(discord.ui.Select):
 
         try:
             bot_member = guild.me
-
             if bot_member is None:
                 bot_member = await guild.fetch_member(bot.user.id)
 
             overwrites = {
-                guild.default_role:
-                    discord.PermissionOverwrite(
-                        view_channel=False
-                    ),
-
-                member:
-                    discord.PermissionOverwrite(
-                        view_channel=True,
-                        send_messages=True,
-                        read_message_history=True
-                    ),
-
-                bot_member:
-                    discord.PermissionOverwrite(
-                        view_channel=True,
-                        send_messages=True,
-                        read_message_history=True
-                    )
+                guild.default_role: discord.PermissionOverwrite(
+                    view_channel=False
+                ),
+                member: discord.PermissionOverwrite(
+                    view_channel=True,
+                    send_messages=True,
+                    read_message_history=True
+                ),
+                bot_member: discord.PermissionOverwrite(
+                    view_channel=True,
+                    send_messages=True,
+                    read_message_history=True
+                )
             }
 
             safe_name = "".join(
                 c.lower() if c.isalnum() else "-"
                 for c in member.display_name
-            ).strip("-")
-
-            if not safe_name:
-                safe_name = "user"
+            ).strip("-") or "user"
 
             channel = await guild.create_text_channel(
                 name=f"ticket-{safe_name[:40]}",
                 overwrites=overwrites,
-                topic=(
-                    f"Ticket: {category_name} | "
-                    f"User: {member.id}"
-                )
+                topic=f"Ticket: {category_name} | User: {member.id}"
             )
 
             embed = discord.Embed(
@@ -494,7 +449,6 @@ class TicketSelect(discord.ui.Select):
                 "Bot needs Manage Channels permission.",
                 ephemeral=True
             )
-
         except discord.HTTPException as error:
             await interaction.response.send_message(
                 f"Ticket creation failed: {error}",
@@ -506,11 +460,8 @@ class TicketView(discord.ui.View):
 
     def __init__(self, ticket_types):
         super().__init__(timeout=None)
-
         if ticket_types:
-            self.add_item(
-                TicketSelect(ticket_types)
-            )
+            self.add_item(TicketSelect(ticket_types))
 
 
 # ==================================================
@@ -521,20 +472,18 @@ class TicketView(discord.ui.View):
     name="vouch",
     description="Vouch for another user"
 )
-@app_commands.describe(
-    user="User you want to vouch for"
-)
+@app_commands.describe(user="User you want to vouch for")
 async def vouch(
     interaction: discord.Interaction,
     user: discord.Member
 ):
-
     if user.id == interaction.user.id:
         return await interaction.response.send_message(
             "You cannot vouch for yourself.",
             ephemeral=True
         )
 
+    # Repeat vouches are allowed.
     db_execute(
         """
         INSERT INTO vouches (user_id, total)
@@ -549,7 +498,6 @@ async def vouch(
         "SELECT total FROM vouches WHERE user_id = ?",
         (str(user.id),)
     )
-
     total = result[0] if result else 0
 
     embed = discord.Embed(
@@ -560,10 +508,7 @@ async def vouch(
         ),
         color=discord.Color.dark_gold()
     )
-
-    await interaction.response.send_message(
-        embed=embed
-    )
+    await interaction.response.send_message(embed=embed)
 
 
 # ==================================================
@@ -583,7 +528,6 @@ async def msg(
     title: str,
     description: str
 ):
-
     if not is_admin(interaction):
         return await interaction.response.send_message(
             "Administrator permission required.",
@@ -600,10 +544,7 @@ async def msg(
         "Embed sent successfully.",
         ephemeral=True
     )
-
-    await interaction.channel.send(
-        embed=embed
-    )
+    await interaction.channel.send(embed=embed)
 
 
 # ==================================================
@@ -625,7 +566,6 @@ async def queue(
     items: str,
     amount: str
 ):
-
     if not is_admin(interaction):
         return await interaction.response.send_message(
             "Administrator permission required.",
@@ -644,34 +584,11 @@ async def queue(
         title="Order Queue",
         color=discord.Color.dark_gold()
     )
-
-    embed.add_field(
-        name="Customer",
-        value=user.mention,
-        inline=False
-    )
-
-    embed.add_field(
-        name="Items",
-        value=items,
-        inline=False
-    )
-
-    embed.add_field(
-        name="Amount",
-        value=amount,
-        inline=False
-    )
-
-    embed.add_field(
-        name="Status",
-        value="Processing",
-        inline=False
-    )
-
-    embed.set_footer(
-        text=f"Queue ID: {queue_id}"
-    )
+    embed.add_field(name="Customer", value=user.mention, inline=False)
+    embed.add_field(name="Items", value=items, inline=False)
+    embed.add_field(name="Amount", value=amount, inline=False)
+    embed.add_field(name="Status", value="Processing", inline=False)
+    embed.set_footer(text=f"Queue ID: {queue_id}")
 
     await interaction.response.send_message(
         embed=embed,
@@ -696,16 +613,18 @@ async def set_ticket(
     name: str,
     description: str
 ):
-
     if not is_admin(interaction):
         return await interaction.response.send_message(
             "Administrator permission required.",
             ephemeral=True
         )
 
-    if not name.strip():
+    name = name.strip()
+    description = description.strip()
+
+    if not name or not description:
         return await interaction.response.send_message(
-            "Category name cannot be empty.",
+            "Category name and description cannot be empty.",
             ephemeral=True
         )
 
@@ -716,7 +635,7 @@ async def set_ticket(
         ON CONFLICT(name)
         DO UPDATE SET description = excluded.description
         """,
-        (name.strip(), description.strip())
+        (name, description)
     )
 
     await interaction.response.send_message(
@@ -733,14 +652,11 @@ async def set_ticket(
     name="remove_set",
     description="Remove a ticket category"
 )
-@app_commands.describe(
-    name="Ticket category to remove"
-)
+@app_commands.describe(name="Ticket category to remove")
 async def remove_set(
     interaction: discord.Interaction,
     name: str
 ):
-
     if not is_admin(interaction):
         return await interaction.response.send_message(
             "Administrator permission required.",
@@ -767,7 +683,6 @@ async def remove_set(
     description="Publish the ticket selection panel"
 )
 async def see(interaction: discord.Interaction):
-
     if not is_admin(interaction):
         return await interaction.response.send_message(
             "Administrator permission required.",
@@ -775,12 +690,19 @@ async def see(interaction: discord.Interaction):
         )
 
     ticket_types = db_fetchall(
-        "SELECT name, description FROM ticket_types"
+        "SELECT name, description FROM ticket_types ORDER BY name"
     )
 
     if not ticket_types:
         return await interaction.response.send_message(
             "No ticket categories. Use `/set` first.",
+            ephemeral=True
+        )
+
+    if len(ticket_types) > 25:
+        return await interaction.response.send_message(
+            "Discord dropdowns support up to 25 categories. "
+            "Remove some categories before publishing.",
             ephemeral=True
         )
 
@@ -797,7 +719,6 @@ async def see(interaction: discord.Interaction):
         "Ticket panel published.",
         ephemeral=True
     )
-
     await interaction.channel.send(
         embed=embed,
         view=TicketView(ticket_types)
@@ -813,30 +734,6 @@ async def see(interaction: discord.Interaction):
     description="Display payment methods"
 )
 async def pay(interaction: discord.Interaction):
-
     embed = discord.Embed(
         title="VANTREX Payment Methods",
-        description="Available payment methods:",
-        color=discord.Color.dark_gold()
-    )
-
-    embed.add_field(
-        name="GCash",
-        value="`09461582601`",
-        inline=False
-    )
-
-    embed.add_field(
-        name="GoTyme",
-        value="`09461582601`",
-        inline=False
-    )
-
-    embed.add_field(
-        name="Load",
-        value="`09461582601 (TNT NET)`",
-        inline=False
-    )
-
-    embed.set_footer(
-    
+        description="Available payment m
